@@ -585,6 +585,8 @@ GGUF_REMOTE = {"shard1": GGUF_BUILD + "/" + GGUF_FILES["shard1"][0], "shard2": G
 GGUF_INSTALL_EXTRA_GB = GGUF_QUANTS[GGUF_BUILD]["extra_gb"]
 GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by tools/qwen4_split_gguf.py beside the shards
 GGUF_MTP_RT = "mtp-rt"                                       # the drafter runtime the engine reads (built at install by the BF16 route below)
+GGUF_EMBEDDED_MTP_CACHE = "mtp-embedded-native-cache"
+GGUF_MTP_RT_FILES = ("dense.bin", "dense.txt", "experts.bin", "experts.txt")
 #: THE drafter of the GGUF build (#7779's BF16 route, owner 2026-12-04): built at install from the public Qwen repo at the PINNED revision (HF_REVISION), only the `mtp.*` tensors by range requests (resumable, never
 #: R2): tools/mtp_fetch.py fetch -> tools/mtp_pack.py --experts q8_0 -> tools/mtp_rt.py -> <folder>/mtp-rt (923 MiB).  K of `--spec K` is 3 on every card (qwen4_fit.MTP_SPEC_DEFAULT).  Unsloth's 1.95 GB MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf is no longer downloaded.
 MTP_REPO = "Qwen/Qwen4-35B-A3B"                              # the public repo (setup.py makes the URL: <host>/<repo>/resolve/<HF_REVISION>/)
@@ -1018,6 +1020,21 @@ def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False) -> str | 
             return METAL_MTP_SOURCE_FILE
         return None
     if gguf:
+        if p.parent.name == GGUF_EMBEDDED_MTP_CACHE:
+            try:
+                record = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
+                files = record["files"]
+                has_subset = bool(record["inputs"]["subset_sha256"])
+                if (p / "draft_vocab.bin").exists() != has_subset:
+                    return str(Path(p.name) / "draft_vocab.bin")
+                names = GGUF_MTP_RT_FILES + (("draft_vocab.bin",) if has_subset else ())
+                for name in names:
+                    file = p / name
+                    if not file.is_file() or not (0 < file.stat().st_size == files[name][0]):
+                        return str(Path(p.name) / name)
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                return str(Path(p.name) / "manifest.json")
+            return None
         return None if (p / "dense.bin").is_file() else str(Path(p.name) / "dense.bin")
     return None if p.is_file() else p.name
 

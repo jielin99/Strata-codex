@@ -43,7 +43,8 @@ SYCL 构建脚本默认生成 Arc Pro B70 的 GPU 代码。
 
 ## 3. 预检、准备模型和启动
 
-在同一 CMD 运行。`--check` 检查 Windows PCI ID、Level Zero 枚举和引擎形状。
+在同一 CMD 运行。`--check` 检查 Windows PCI ID 和 Level Zero 枚举，然后让指定的引擎通过
+`--probe-device` 在 Arc 140T 上执行一个小内核，确认设备和 `q4_lite` 形状。升级到带此预检的分支后先按第 2 节重建引擎。
 
 ```bat
 set "STRATA140T_ENGINE=%CD%\build-qwen4-arc140t\strata.exe"
@@ -103,8 +104,19 @@ curl.exe --fail --max-time 300 http://127.0.0.1:8088/v1/chat/completions ^
 
 ### 128K 推测解码
 
-对 `UD-IQ4_XS`，用第 3 节的安装命令加 `--mtp on`，并把 `--context` 改为 `131072`。安装从已有的第一份 GGUF 分片提取 MTP 层，另写约 0.62 GB 的运行文件。草稿窗口为 `K=2`，使用中日韩词表子集。开启 MTP 时，Windows 识别的物理内存总量达到 60 GiB 则采用 2048 token 分块，容量较小的机器采用 1024。用 `--mtp off` 可恢复关闭 MTP 的 512 分块配置。
+对 `UD-IQ4_XS`，用第 3 节的安装命令加 `--mtp on`，并把 `--context` 改为 `131072`。安装从已有的第一份 GGUF 分片提取 MTP 层，另写约 0.62 GB 的运行文件。草稿窗口为 `K=2`，使用中日韩词表子集。开启 MTP 时，Windows 识别的物理内存总量达到 60 GiB 则默认采用 2048 token 分块，容量较小的机器默认采用 1024。关闭 MTP 时默认分块为 512 token。
+
+`--arc-prefill 1024` 可单独指定较小的提示词分块，也可用 `--arc-prefill 2048` 在关闭 MTP 时使用同样的分块做对照。引擎启动时还会检查剩余内存，并在预填充缓冲区放不下时尝试较小的分块。
+
+每代新 MTP 缓存有独立目录和完整性清单。重新运行安装时会校验运行文件，内容受损时生成新一代缓存。已经运行的服务可以继续使用它启动时的那一代。随包的中日韩子词表与验证过的词表指纹配对，其他词表使用完整的 MTP 输出词表。
 
 同一台 64 GB ThinkPad 上，固定 128K 上限的两条英文和一条中文请求各生成 128 token。开启 MTP 并采用 1024 分块后，生成速度从 10.3、10.4、10.4 tok/s 提升至 14.7、13.3、13.6 tok/s。三条请求的贪心解码文本逐字一致。一条 1,261 token 的提示词回归中，两次都返回预期标记，请求从 23.9 秒缩短为 18.5 秒。
 
 固定 128K 上下文上限和 MTP `K=2`，在同一台机器上用两份无前缀缓存的输入对比分块。8,191 token 的首字延迟从 113.7 秒降至 83.8 秒，32,759 token 从 442.8 秒降至 325.1 秒。两种分块都返回了预期标记，各方案的 10,240 个专家缓存槽均已填满。1024 分块下也复测了 `K=3`，三条中英文请求的生成速度与 `K=2` 基本持平，贪心解码文本逐字一致。
+
+复测时对每个配置使用独占 GPU 的新服务实例。以下命令记录首字延迟、生成速度、缓存命中、提示词和回复的 SHA-256。提供 UTF-8 提示词文件与预期答案时，可复测实际长度的冷输入。
+
+```bat
+terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --url http://127.0.0.1:8088/v1 --cold
+terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --input long-prompt.txt --expect BLUEORCHID --cold
+```

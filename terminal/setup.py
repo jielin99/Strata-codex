@@ -8087,9 +8087,13 @@ _SETUP_FLAGS = None
 
 
 def explicit_args(a) -> list[str]:
-    """The engine options this run's command line sets that the person keeps from now on (user_args): --vram-reserve-mib."""
-    n = getattr(a, "vram_reserve_mib", None)
-    return ["--vram-reserve-mib", str(n)] if n is not None else []
+    """The engine options this run's command line sets that the person keeps from now on (user_args)."""
+    args = []
+    for name, flag in (("vram_reserve_mib", "--vram-reserve-mib"), ("arc_prefill", "--prefill")):
+        value = getattr(a, name, None)
+        if value is not None:
+            args.extend((flag, str(value)))
+    return args
 
 
 def carry_user_args(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[str]:
@@ -12024,22 +12028,69 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if gguf.is_file() else None
 
 
-def qwen4_arc140t_mtp_rt(prep: Path, shard1: Path) -> Path:
-    """Prepare the native draft layer embedded in the UD-IQ4_XS GGUF."""
-    rt = prep / "mtp-embedded-native"
-    files = ("dense.bin", "dense.txt", "experts.bin", "experts.txt")
+# The token IDs in this shipped subset were checked against this Qwen4 vocabulary.
+QWEN4_ARC140T_VOCAB_SHA = "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
+QWEN4_ARC140T_CJK_SHA = "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
+
+
+def qwen4_arc140t_mtp_rt(prep: Path, shard1: Path, tokdir: Path) -> Path:
+    """Publish a verified, immutable draft runtime. Running engines keep their current generation."""
     tool = qwen4_gguf_tool("tools/qwen4_mtp_rt.py", "extracts the embedded draft layer", "UD-IQ4_XS")
-    if not all(qwen4_fresh(rt / name, shard1, tool) for name in files):
-        free = free_gb(prep)
-        if free is not None and free < 0.65:
-            fail(f"not enough free disk space in {prep}: the embedded MTP runtime needs about 0.63 GB")
-        with tempfile.TemporaryDirectory(prefix=".mtp-", dir=prep) as tmp:
-            staged = Path(tmp)
-            run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(staged), "--experts", "native"])
-            rt.mkdir(exist_ok=True)
-            for name in files:
-                (staged / name).replace(rt / name)
-    refresh_draft_vocab(rt)
+    shard1 = shard1.resolve()
+
+    def source_metadata():
+        info = shard1.stat()
+        return [str(shard1), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    vocab_path = tokdir / "vocab.json"
+    vocab_sha = _hash_file(vocab_path, vocab_path.stat().st_size)
+    cjk = ROOT / "data" / "draft_vocab.bin"
+    subset = cjk.read_bytes() if vocab_sha == QWEN4_ARC140T_VOCAB_SHA and cjk.is_file() else None
+    if subset is not None and hashlib.sha256(subset).hexdigest() != QWEN4_ARC140T_CJK_SHA:
+        subset = None
+    inputs = {"version": 1, "source": source_metadata(), "extractor": hashlib.sha256(tool.read_bytes()).hexdigest(),
+              "tokenizer_sha256": vocab_sha, "subset_sha256": hashlib.sha256(subset).hexdigest() if subset is not None else None}
+    key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:24]
+    cache = prep / qwen4_family.GGUF_EMBEDDED_MTP_CACHE
+    files = qwen4_family.GGUF_MTP_RT_FILES
+    if subset is not None:
+        files += ("draft_vocab.bin",)
+
+    def fingerprints(folder):
+        result = {}
+        for name in files:
+            path = folder / name
+            size = path.stat().st_size
+            if size <= 0 or not path.is_file():
+                raise OSError(f"{path} is not a nonempty file")
+            result[name] = [size, _hash_file(path, size)]
+        return result
+
+    for candidate in sorted(cache.glob(f"{key}-*")):
+        try:
+            record = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
+            if (isinstance(record, dict) and record.get("inputs") == inputs and
+                    re.fullmatch(r"[0-9a-f]{64}", str(record.get("source_sha256", ""))) and
+                    (candidate / "draft_vocab.bin").exists() == (subset is not None) and
+                    record.get("files") == fingerprints(candidate) and source_metadata() == inputs["source"]):
+                return candidate
+        except (OSError, ValueError):
+            continue
+
+    if free_gb(cache) < 0.65:
+        fail(f"not enough free disk space in {cache}: the embedded MTP runtime needs about 0.63 GB")
+    with tempfile.TemporaryDirectory(prefix=".mtp-", dir=cache) as tmp:
+        staged = Path(tmp) / "runtime"
+        source_sha = _hash_file(shard1, inputs["source"][3])
+        run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(staged), "--experts", "native"])
+        if subset is not None:
+            (staged / "draft_vocab.bin").write_bytes(subset)
+        manifest = {"inputs": inputs, "source_sha256": source_sha, "files": fingerprints(staged)}
+        if source_metadata() != inputs["source"]:
+            fail(f"{shard1.name} changed while preparing MTP", "finish copying the GGUF file and run setup again")
+        (staged / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        rt = cache / f"{key}-{Path(tmp).name.removeprefix('.mtp-')}"
+        atomic.replace(staged, rt)
     return rt
 
 
@@ -12150,7 +12201,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
     if arc140t_mtp:
-        mtp_rt = qwen4_arc140t_mtp_rt(prep, shard1)
+        mtp_rt = qwen4_arc140t_mtp_rt(prep, shard1, tokdir)
     elif mac_gguf:
         mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
     else:
@@ -12180,7 +12231,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if arc140t_mtp:
             # The 2048-token profile was validated on the 64 GB Arc 140T.
             chunk = 2048 if ram_gib >= 60 else 1024
-        args[args.index("--prefill") + 1] = str(chunk)
+        args[args.index("--prefill") + 1] = str(getattr(a, "arc_prefill", None) or chunk)
         args.extend(("--stream-experts", "--no-prefill-borrow"))
         cfg["env"] = QWEN4_ARC140T_ENV.copy()
     if backend != "cuda":
@@ -12288,14 +12339,24 @@ def qwen4_windows_arc140t_setup(a) -> int:
     env = {**os.environ, **QWEN4_ARC140T_ENV}
     try:
         listed = subprocess.run([sycl_ls], env=env, capture_output=True, text=True, errors="replace", timeout=30)
-        geometry = subprocess.run([str(exe), "--geometry"], env=env, capture_output=True, text=True, errors="replace", timeout=30)
+        probe = subprocess.run([str(exe), "--probe-device"], env=env, capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
         fail(f"the Arc 140T engine preflight failed: {exc}", hint)
     devices = [line for line in listed.stdout.splitlines() if line.startswith("[level_zero:gpu]")]
     if listed.returncode or len(devices) != 1 or "140t" not in devices[0].lower():
         fail("Level Zero did not report exactly one GPU, the Intel Arc 140T", hint)
-    if geometry.returncode or geometry.stdout.strip() != qwen4_family.SHAPE:
-        fail(f"{exe} did not report the q4_lite geometry (exit {geometry.returncode})", hint)
+    if probe.returncode:
+        details = (probe.stderr or probe.stdout).strip().splitlines()
+        detail = f": {details[0]}" if details else ""
+        fail(f"{exe} failed the Level Zero device probe (exit {probe.returncode}){detail}", hint)
+    try:
+        device = json.loads(probe.stdout)
+    except ValueError:
+        device = None
+    if (not isinstance(device, dict) or device.get("backend") != "level_zero" or
+            device.get("vendor_id") != 0x8086 or device.get("device_id") != 0x7D51 or
+            device.get("geometry") != qwen4_family.SHAPE):
+        fail(f"{exe} did not verify the q4_lite SYCL engine on the Arc 140T", hint)
     ok(f"Level Zero: {devices[0]}")
     ok(f"Qwen4 engine: {exe}")
     if a.check:
@@ -14392,6 +14453,8 @@ def main() -> int:
                          "Volta). 12 also runs with an older driver (Windows 528+, Linux 525+). docs/OLDER_GPUS.md")
     ap.add_argument("--prebuilt", default=os.environ.get("STRATA_PREBUILT_URL", PREBUILT_URL),
                     help="where the ready-made engine is (a URL folder or a local folder)")
+    ap.add_argument("--arc-prefill", type=int, choices=(512, 1024, 1536, 2048, 3072, 4096),
+                    help="override the prompt chunk for the local Windows Qwen4 Arc 140T engine")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 15-30 minutes, longer on a slow card), then start the model")
@@ -14466,6 +14529,9 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.arc_prefill is not None and not (WIN and not CONTROL and a.family in QWEN4_FAMILIES and
+                                          a.backend == "sycl" and a.prebuilt != PREBUILT_URL):
+        ap.error("--arc-prefill requires the local Windows Qwen4 SYCL setup and --prebuilt strata.exe")
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)

@@ -1890,6 +1890,34 @@ int main(int argc, char **argv) try {
             std::printf("%s\n", strata::core::kGeometryName);
             return 0;
         }
+        if (std::strcmp(argv[i], "--probe-device") == 0) {
+            auto& queue = dpct::get_in_order_queue();
+            const auto device = queue.get_device();
+            if (!device.is_gpu() || device.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+                std::fprintf(stderr, "strata: the device probe needs a Level Zero GPU\n");
+                return 1;
+            }
+            auto release = [&queue](uint32_t* p) { sycl::free(p, queue); };
+            std::unique_ptr<uint32_t, decltype(release)> storage(sycl::malloc_device<uint32_t>(1, queue), release);
+            if (!storage) {
+                std::fprintf(stderr, "strata: the device probe could not allocate a GPU buffer\n");
+                return 1;
+            }
+            constexpr uint32_t kProbe = 0x1234abcd;
+            uint32_t* gpu_word = storage.get();
+            uint32_t host_word = 0;
+            queue.single_task<class StrataDeviceProbe>([=] { *gpu_word = kProbe; }).wait_and_throw();
+            queue.memcpy(&host_word, gpu_word, sizeof(host_word)).wait_and_throw();
+            if (host_word != kProbe) {
+                std::fprintf(stderr, "strata: the device probe returned a wrong result\n");
+                return 1;
+            }
+            const unsigned id = device.has(sycl::aspect::ext_intel_device_id)
+                ? device.get_info<sycl::ext::intel::info::device::device_id>() : 0;
+            std::printf("{\"backend\":\"level_zero\",\"vendor_id\":%u,\"device_id\":%u,\"geometry\":\"%s\"}\n",
+                        device.get_info<sycl::info::device::vendor_id>(), id, strata::core::kGeometryName);
+            return 0;
+        }
     }
     // #6250, #4698: STRATA_VERIFY_NO_HOST=1 without STRATA_VERIFY_DEVICE_PLAN leaves a layer with an expert outside VRAM unplanned (strata-sycl.sh sets both;
     // an engine started without it, as the packaged component is, with only NO_HOST=1 ended "the GPU stopped waiting for the plan (flag A)" or wrote "!!!").

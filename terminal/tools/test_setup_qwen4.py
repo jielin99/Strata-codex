@@ -1225,6 +1225,103 @@ class MtpChain(unittest.TestCase):
         self.assertEqual(qwen4_fit.GGUF_MTP_FETCH_BYTES, qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES)
 
 
+class Arc140tMtpCache(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prep = Path(tmp.name)
+        self.shard = self.prep / "source.gguf"
+        self.shard.write_bytes(b"original shard")
+        self.tokdir = self.prep / "tokenizer"
+        self.tokdir.mkdir()
+        (self.tokdir / "vocab.json").write_text("{}", encoding="utf-8")
+        tool = self.prep / "extractor.py"
+        tool.touch()
+        self.enterContext(mock.patch.object(setup, "qwen4_gguf_tool", return_value=tool))
+        self.enterContext(mock.patch.object(setup, "free_gb", side_effect=self._free))
+        self.extract = self.enterContext(mock.patch.object(setup, "run", side_effect=self._extract))
+
+    @staticmethod
+    def _free(folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        return 1
+
+    @staticmethod
+    def _extract(command):
+        out = Path(command[command.index("--out") + 1])
+        out.mkdir()
+        for name in qwen4_family.GGUF_MTP_RT_FILES:
+            (out / name).write_bytes(name.encode())
+
+    def prepare(self):
+        return setup.qwen4_arc140t_mtp_rt(self.prep, self.shard, self.tokdir)
+
+    def test_reuses_verified_files_and_rebuilds_same_size_corruption(self):
+        before = self.prepare()
+        self.assertEqual(self.prepare(), before)
+        self.extract.assert_called_once()
+        (before / "dense.bin").write_bytes(b"corrupted")  # same length as "dense.bin"
+        repaired = self.prepare()
+        self.assertNotEqual(repaired, before)
+        self.assertEqual((before / "dense.bin").read_bytes(), b"corrupted")
+        self.assertEqual((repaired / "dense.bin").read_bytes(), b"dense.bin")
+        manifest = json.loads((repaired / "manifest.json").read_text())
+        self.assertEqual(manifest["source_sha256"], hashlib.sha256(self.shard.read_bytes()).hexdigest())
+
+    def test_truncation_is_reported_at_start_and_an_interrupted_setup_leaves_the_prior_generation(self):
+        before = self.prepare()
+        self.assertIsNone(qwen4_family.mtp_files_missing(before, gguf=True))
+        (before / "experts.bin").write_bytes(b"x")
+        self.assertEqual(qwen4_family.mtp_files_missing(before, gguf=True), str(Path(before.name) / "experts.bin"))
+        self.extract.side_effect = RuntimeError("interrupted extraction")
+        with self.assertRaisesRegex(RuntimeError, "interrupted extraction"):
+            self.prepare()
+        self.assertEqual(list(before.parent.iterdir()), [before])
+
+    def test_uses_a_new_generation_when_the_source_changes(self):
+        before = self.prepare()
+        self.shard.write_bytes(b"different source shard")
+        self.assertNotEqual(self.prepare(), before)
+        self.assertTrue(before.is_dir())
+
+    def test_the_bundled_subset_is_only_used_with_the_verified_tokenizer(self):
+        data = self.prep / "data"
+        data.mkdir()
+        subset = data / "draft_vocab.bin"
+        subset.write_bytes(b"subset")
+        vocab = self.tokdir / "vocab.json"
+        expected = hashlib.sha256(vocab.read_bytes()).hexdigest()
+        with (mock.patch.object(setup, "ROOT", self.prep), mock.patch.object(setup, "QWEN4_ARC140T_VOCAB_SHA", expected),
+              mock.patch.object(setup, "QWEN4_ARC140T_CJK_SHA", hashlib.sha256(subset.read_bytes()).hexdigest())):
+            self.assertEqual((self.prepare() / "draft_vocab.bin").read_bytes(), b"subset")
+            subset.write_bytes(b"other subset")
+            self.assertFalse((self.prepare() / "draft_vocab.bin").exists())
+            vocab.write_text('{"different": 0}', encoding="utf-8")
+            self.assertFalse((self.prepare() / "draft_vocab.bin").exists())
+
+
+class Arc140tPreflight(unittest.TestCase):
+    def test_check_requires_the_binary_to_execute_on_the_arc140t(self):
+        from strata_control import engine_component
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "strata.exe"
+            exe.touch()
+            params = ns(prebuilt=str(exe), check=True)
+            listed = subprocess.CompletedProcess([], 0, "[level_zero:gpu] Intel Arc(TM) 140T\n", "")
+            device = {"backend": "level_zero", "vendor_id": 0x8086, "device_id": 0x7D51, "geometry": "q4_lite"}
+            with (mock.patch.object(engine_component, "windows_display_adapters", return_value=[{"vendor": "8086", "device": 0x7D51}]),
+                  mock.patch.object(setup.shutil, "which", return_value="sycl-ls"), mock.patch.object(setup, "ok")):
+                with mock.patch.object(setup.subprocess, "run", side_effect=[listed, subprocess.CompletedProcess([], 0, json.dumps(device), "")]) as ran:
+                    self.assertEqual(setup.qwen4_windows_arc140t_setup(params), 0)
+                    self.assertEqual(ran.call_args.args[0], [str(exe.resolve()), "--probe-device"])
+                device["device_id"] = 0
+                with (mock.patch.object(setup.subprocess, "run", side_effect=[listed, subprocess.CompletedProcess([], 0, json.dumps(device), "")]),
+                      mock.patch.object(setup, "fail", side_effect=ValueError("wrong device"))):
+                    with self.assertRaisesRegex(ValueError, "wrong device"):
+                        setup.qwen4_windows_arc140t_setup(params)
+
+
 class GgufRamAndSlots(unittest.TestCase):
     """UD-Q4_K_XL: about 64 GB of RAM is recommended (a warning below it), and the expert slots a card holds are said in words."""
 
