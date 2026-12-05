@@ -115,7 +115,9 @@ def main():
     workload.add_argument("--input", type=Path, help="one UTF-8 prompt file in place of the three short prompts")
     workload.add_argument("--length", type=int, help="construct a prompt of about this many tokens from repo documents")
     parser.add_argument("--expect", help="exact answer for the supplied prompt (ignoring trailing . or !)")
-    parser.add_argument("--cold", action="store_true", help="require zero tokens reused by the engine")
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--cold", action="store_true", help="require zero tokens reused by the engine")
+    cache.add_argument("--min-reused", type=int, help="require at least this many tokens reused by the engine")
     parser.add_argument("--draft-min-p", type=float, help="test a different MTP confidence threshold for these requests")
     args = parser.parse_args()
     base = urlsplit(args.url)
@@ -123,6 +125,8 @@ def main():
         parser.error("--expect requires --input or --length")
     if args.length is not None and not 512 <= args.length <= args.context - 64:
         parser.error("--length must leave room for the response within the context")
+    if args.min_reused is not None and not 1 <= args.min_reused <= args.context:
+        parser.error("--min-reused must be positive and at most the context length")
     if args.draft_min_p is not None and not 0 <= args.draft_min_p <= 1:
         parser.error("--draft-min-p must be between 0 and 1")
     if base.scheme != "http" or not base.hostname:
@@ -152,16 +156,22 @@ def main():
         if final["started"] != current["started"] or final["activity"]["requests"] != current["activity"]["requests"] + 1:
             raise RuntimeError("another request made the server timings ambiguous")
         timing = final["last_timings"]
+        failures = []
         if args.cold and timing["cache_n"]:
-            raise RuntimeError(f"not a cold run: {timing['cache_n']} tokens reused")
+            failures.append(f"not a cold run: {timing['cache_n']} tokens reused")
+        if args.min_reused is not None and timing["cache_n"] < args.min_reused:
+            failures.append(f"expected at least {args.min_reused} cached tokens, got {timing['cache_n']}")
         if cases is PROMPTS and timing["predicted_n"] != cap:
-            raise RuntimeError(f"short test did not generate {cap} tokens")
+            failures.append(f"short test did not generate {cap} tokens")
         if expect is not None and outcome["text"].rstrip(".!") != expect:
-            raise RuntimeError(f"expected {expect!r}, received {outcome['text']!r}")
+            failures.append(f"expected {expect!r}, received {outcome['text']!r}")
         if args.length is not None and abs(timing["cache_n"] + timing["prompt_n"] - args.length) > 40:
-            raise RuntimeError(f"actual prompt count did not match {args.length}")
+            failures.append(f"actual prompt count did not match {args.length}")
         print(json.dumps({"label": label, "model": model, "engine": final["engine"], "context": args.context,
-                          "draft_min_p": args.draft_min_p, **outcome, "timing": timing}, ensure_ascii=True), flush=True)
+                          "draft_min_p": args.draft_min_p, **outcome, "timing": timing,
+                          "validation_errors": failures}, ensure_ascii=True), flush=True)
+        if failures:
+            raise RuntimeError("; ".join(failures))
         current = final
 
 

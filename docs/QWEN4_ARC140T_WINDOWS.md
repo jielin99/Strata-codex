@@ -125,6 +125,8 @@ curl.exe --fail --max-time 300 http://127.0.0.1:8088/v1/chat/completions ^
 
 4096 分块另外完整读入了 65,546 个冷输入 token，成功找回输入开头和中部各一条记录里的校验码。首字延迟为 542.6 秒，读入速度为 120.8 tok/s。14 个 WDDM 样本中，引擎进程的共享 GPU 内存用量约为 22.9 GiB，预算约为 46.7 GiB，系统可用物理内存为 27.0–27.3 GiB。
 
+同一配置通过了 122,886 token 的双位置检索。冷请求正确返回两个校验码，首字延迟 1090.1 秒，读入 113.9 tok/s。只交换末尾指令中的校验码顺序后，模型复用了 114,944 个 token，重新读入 7,942 个 token，首字延迟为 85.8 秒，两处校验码仍正确。
+
 复测时对每个配置使用独占 GPU 的新服务实例。以下命令记录首字延迟、生成速度、缓存命中、提示词和回复的 SHA-256。提供 UTF-8 提示词文件与预期答案时，可复测实际长度的冷输入。
 
 ```bat
@@ -132,6 +134,8 @@ terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --url http://1
 terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --input long-prompt.txt --expect BLUEORCHID --cold
 terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --length 32768 --cold
 ```
+
+冷热对照可以用两份共享长前缀的提示词文件。第一份加 `--cold`，第二份加 `--min-reused N`，由实际缓存命中数验证门槛。脚本将答复或缓存验证的失败原因保存在 JSON 记录中。
 
 ### 专家内核微基准
 
