@@ -208,7 +208,7 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support (the CPU expert pool)" 
 # build machine's CPU, GGML_NATIVE, as up to 0.2.15).
 option(STRATA_OWN_CPU_QUANT "CPU expert pool and --mtp-q4 on the Strata quant layer instead of ggml-cpu's type traits" ON)
 option(STRATA_SYCL_PARITY "Build the kernel parity tests" ON)
-option(STRATA_SYCL_EXPERT_BENCH "Build the native expert benchmark without the parity targets" OFF)
+option(STRATA_SYCL_EXPERT_BENCH "Build the native and grouped XMX expert benchmarks without the full parity suite" OFF)
 # Q6_K gate/up in the grouped expert kernels (UD-Q6_K_XL, layer 2 of UD-Q5_K_XL): on by default, as in the CUDA / HIP
 # build (MODEL-UPDATE Phase 1)
 option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_K_XL, UD-Q5_K_XL)" ON)
@@ -682,8 +682,6 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   set_tests_properties(sycl_payload_pairs PROPERTIES ENVIRONMENT "STRATA_SYCL_A770_FAST=1;STRATA_DOORBELL_CHECK=1")   # opt-in paths; publish_res copies x only with the check
   add_executable(xmx_gemm_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xmx_gemm_bench.cpp)   # XMX quantized GEMM vs dequant+oneMKL
   target_link_libraries(xmx_gemm_bench PRIVATE strata_kernels strata_prefill)   # -qmkl for the oneMKL reference
-  add_executable(xmx_group_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xmx_group_parity.cpp)   # A770: fused grouped XMX
-  target_link_libraries(xmx_group_parity PRIVATE strata_kernels strata_prefill)
   add_executable(esimd_moe_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_moe_parity.cpp)   # 151-b70: fused int8 expert products vs dequant+oneMKL and FP64
   target_link_libraries(esimd_moe_parity PRIVATE strata_kernels strata_prefill)
   add_test(NAME esimd_moe_parity COMMAND esimd_moe_parity 60 8 2)   # 151-b70: skips (exit 0) on a device without the s8 8x16x32 DPAS
@@ -731,4 +729,9 @@ endif()
 if(STRATA_NATIVE_EXPERTS AND (STRATA_SYCL_PARITY OR STRATA_SYCL_EXPERT_BENCH))
   add_executable(native_expert_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/native_expert_bench.cpp)
   target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu)
+endif()
+
+if(STRATA_SYCL_PARITY OR STRATA_SYCL_EXPERT_BENCH)
+  add_executable(xmx_group_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xmx_group_parity.cpp)
+  target_link_libraries(xmx_group_parity PRIVATE strata_kernels strata_prefill)
 endif()

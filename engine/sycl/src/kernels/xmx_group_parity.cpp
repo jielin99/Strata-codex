@@ -1,16 +1,21 @@
-// xmx_group_parity: iq_xmx_grouped (the A770 port's fused decode + grouped XMX) against the engine's dequant +
-// oneMKL per expert, on random expert blobs of each format the native packs use.  Also times both.
+// xmx_group_parity: compare fused grouped XMX against dequantization and the engine's dense GEMM per expert.
 //   xmx_group_parity [mean_rows=160] [n=16]
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/sycl_queue.hpp"
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#ifdef STRATA_SYCL_NO_ONEMKL
+#include "strata/prefill/xmx_dense_gemm.hpp"
+#else
 #include <dpct/blas_utils.hpp>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <stdexcept>
 #include <vector>
 static uint16_t f2h(float f) { return sycl::bit_cast<uint16_t>(sycl::half(f)); }
 int main(int argc, char** argv) {
@@ -28,8 +33,14 @@ int main(int argc, char** argv) {
     }
 #endif
 #endif
-    dpct::blas::descriptor_ptr hd = new dpct::blas::descriptor();
-    hd->set_queue(q);
+#ifdef STRATA_SYCL_NO_ONEMKL
+    constexpr const char* reference_name = "dense XMX";
+#else
+    constexpr const char* reference_name = "oneMKL";
+    dpct::blas::descriptor handle;
+    handle.set_queue(q);
+#endif
+    const auto& geometry = strata::core::kCompiledGeometry;
     std::mt19937 rng(3);
     std::vector<int32_t> cnt(n);
     std::gamma_distribution<double> gd(1.5, mean / 1.5);
@@ -44,8 +55,10 @@ int main(int argc, char** argv) {
                     Case{14, true},
 #endif
                     Case{8, true}, Case{40, true},
-                    Case{20, false}, Case{42, false}, Case{8, false}, Case{6, false}, Case{7, false}, Case{40, false}}) {
-        const int64_t K = cs.gu ? 2560 : 640, N = cs.gu ? 1280 : 2560, n_ff = 640;
+                    Case{20, false}, Case{42, false}, Case{12, false}, Case{13, false},
+                    Case{8, false}, Case{6, false}, Case{7, false}, Case{40, false}}) {
+        const int64_t n_ff = geometry.n_ff, n_embd = geometry.n_embd;
+        const int64_t K = cs.gu ? n_embd : n_ff, N = cs.gu ? 2 * n_ff : n_embd;
         const int blk_elems = (cs.ty == 20 || cs.ty == 8 || cs.ty == 7 || cs.ty == 6 || cs.ty == 2 || cs.ty == 3) ? 32 :
                               (cs.ty == 42 || cs.ty == 40) ? 64 : 256;
         const size_t blk_bytes = strata::kernels::iq_row_bytes(cs.ty, blk_elems);
@@ -77,12 +90,12 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) {
             auto g = blob();
             dg[i] = sycl::malloc_device<uint8_t>(mat_bytes, *q);
-            q->memcpy(dg[i], g.data(), mat_bytes);
+            q->memcpy(dg[i], g.data(), mat_bytes).wait_and_throw();
             pg[i] = dg[i];
             if (cs.gu) {
                 auto u = blob();
                 du[i] = sycl::malloc_device<uint8_t>(mat_bytes, *q);
-                q->memcpy(du[i], u.data(), mat_bytes);
+                q->memcpy(du[i], u.data(), mat_bytes).wait_and_throw();
                 pu[i] = du[i];
             }
         }
@@ -101,10 +114,16 @@ int main(int argc, char** argv) {
                 if (cs.gu) strata::kernels::iq_dequant_gu_f16(cs.ty, dg[i], du[i], n_ff, K, dw, q);
                 else strata::kernels::iq_dequant_f16(cs.ty, dg[i], N * K, dw, q);
                 const float a = 1.f, b = 0.f;
-                dpct::blas::gemm(hd, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, (int) N, cnt[i],
+#ifdef STRATA_SYCL_NO_ONEMKL
+                using strata::prefill::xmxd::Elem;
+                if (!strata::prefill::xmxd::gemm_tn(*q, Elem::f16, dw, K, dx + o * K, K, yr + o * N, N, N, cnt[i], K, a, b))
+                    throw std::runtime_error("dense XMX reference rejected the expert dimensions");
+#else
+                dpct::blas::gemm(&handle, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, (int) N, cnt[i],
                                  (int) K, &a, dw, dpct::library_data_t::real_half, (int) K, dx + o * K,
                                  dpct::library_data_t::real_half, (int) K, &b, yr + o * N,
                                  dpct::library_data_t::real_float, (int) N, dpct::compute_type::f32);
+#endif
                 o += cnt[i];
             }
         };
@@ -134,8 +153,8 @@ int main(int argc, char** argv) {
         if (bad_ref) std::printf("  (reference non-finite %zu of %zu, fused finite there %zu)\n", bad_ref, a.size(), mism);
         const bool ok = bad == 0 && mism == 0 && mx > 0 && e <= 2e-3 * mx;
         fails += !ok;
-        std::printf("type %2d %-7s rows %5lld: dequant+oneMKL %7.3f ms | fused xmx %7.3f ms (%.2fx)  relerr %.1e  %s\n",
-                    cs.ty, cs.gu ? "gate/up" : "down", (long long) tot, t_ref, t_x, t_ref / t_x, e / (mx > 0 ? mx : 1),
+        std::printf("type %2d %-7s rows %5lld: dequant+%s %7.3f ms | fused xmx %7.3f ms (%.2fx)  relerr %.1e  %s\n",
+                    cs.ty, cs.gu ? "gate/up" : "down", (long long) tot, reference_name, t_ref, t_x, t_ref / t_x, e / (mx > 0 ? mx : 1),
                     ok ? "OK" : "FAIL");
         for (int i = 0; i < n; ++i) { sycl::free(dg[i], *q); if (cs.gu) sycl::free(du[i], *q); }
         sycl::free(dx, *q); sycl::free(dw, *q); sycl::free(yr, *q); sycl::free(yx, *q);
