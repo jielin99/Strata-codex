@@ -12238,6 +12238,7 @@ QWEN4_ARC140T_ENV = {
     "UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS": "1",
     "STRATA_UMA": "1",
     "STRATA_WINDOW_SYNC": "1",
+    "STRATA_VERIFY_STEPPED": "1",  # publish the resident Qwen4 PLE flag before the graph launches
     "STRATA_VERIFY_NO_HOST": "0",
 }
 
