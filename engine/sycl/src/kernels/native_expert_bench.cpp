@@ -10,10 +10,9 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/iq_kernels.hpp"
-
-#include "ggml.h"
 
 #include <chrono>
 #include <cmath>
@@ -56,7 +55,10 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    const auto& geometry = strata::core::kCompiledGeometry;
+    const uint64_t H = geometry.n_embd, FF = geometry.n_ff, E = geometry.n_expert;
+    if (static_cast<uint64_t>(G) > E) { std::fprintf(stderr, "groups cannot exceed the compiled expert count\n"); return 2; }
+    const std::vector<uint64_t> gate_shape{H, FF, E}, down_shape{FF, H, E};
     int failures = 0;
     dpct::queue_ptr s;
     s = dpct::get_current_device().create_queue(true);
@@ -79,25 +81,24 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r)
                 if (ti.name == "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight") t[r] = &ti;
         if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+        if (t[0]->shape != gate_shape || t[1]->shape != gate_shape || t[2]->shape != down_shape || t[0]->type != t[1]->type) {
+            std::printf("layer %d: expert tensors do not match %s\n", l, strata::core::kGeometryName);
+            ++failures;
+            continue;
+        }
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
             std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
         }
-        cpu::NativeFmt ff;    // the full expert's geometry, for strides into the GGUF
-        if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF_FULL, ff, err)) {
-            std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
-        }
-        const size_t dsz = f.bytes - f.down_off, dsz_full = ff.bytes - ff.down_off;
-        const size_t drow = dsz / H, drow_full = dsz_full / H;
+        const size_t down_bytes = f.bytes - f.down_off;
         std::vector<uint8_t> blobs((size_t) G * f.bytes);
         for (int g = 0; g < G; ++g) {
-            const size_t E = (size_t) ((g * 37 + 5) % 256);
+            const size_t expert = (g * 37ull + 5) % E;
             uint8_t* b = blobs.data() + (size_t) g * f.bytes;
-            std::memcpy(b, gguf.tensor_data(*t[0]) + E * ff.up_off, f.up_off);
-            std::memcpy(b + f.up_off, gguf.tensor_data(*t[1]) + E * ff.up_off, f.up_off);
-            for (int64_t r = 0; r < H; ++r)
-                std::memcpy(b + f.down_off + r * drow, gguf.tensor_data(*t[2]) + E * dsz_full + r * drow_full, drow);
+            std::memcpy(b, gguf.tensor_data(*t[0]) + expert * f.up_off, f.up_off);
+            std::memcpy(b + f.up_off, gguf.tensor_data(*t[1]) + expert * f.up_off, f.up_off);
+            std::memcpy(b + f.down_off, gguf.tensor_data(*t[2]) + expert * down_bytes, down_bytes);
         }
         std::mt19937 rng(17 + l);
         std::normal_distribution<float> nd(0.f, 1.f);
@@ -190,7 +191,7 @@ int main(int argc, char** argv) {
             // 2,000 iterations 3,566 ms.  Return microseconds.
             return ms * 1e3 / iters;
         };
-        const double gu_b = (double) G * 2 * f.up_off, d_b = (double) G * dsz;
+        const double gu_b = (double) G * 2 * f.up_off, d_b = (double) G * down_bytes;
         double us[2][3] = {{1e30, 1e30, 1e30}, {1e30, 1e30, 1e30}};
         for (int round = 0; round < 3; ++round)   // interleaved, the minimum: the clocks wander between runs
             for (int k = 0; k < 2; ++k)
@@ -198,7 +199,7 @@ int main(int argc, char** argv) {
         std::printf("layer %2d %-7s/%-6s G %d T %d | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
                     " | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
                     " | hash %016llx | %s\n",
-                    l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T,
+                    l, strata::gguf_type_name(f.gu_type), strata::gguf_type_name(f.d_type), G, T,
                     mref, us[0][0], us[0][1], gu_b / us[0][1] / 1e3, us[0][2], d_b / us[0][2] / 1e3,
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
                     (unsigned long long) fnv1a(got.data(), got.size() * sizeof(float)),

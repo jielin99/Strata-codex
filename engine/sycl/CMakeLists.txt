@@ -208,6 +208,7 @@ option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support (the CPU expert pool)" 
 # build machine's CPU, GGML_NATIVE, as up to 0.2.15).
 option(STRATA_OWN_CPU_QUANT "CPU expert pool and --mtp-q4 on the Strata quant layer instead of ggml-cpu's type traits" ON)
 option(STRATA_SYCL_PARITY "Build the kernel parity tests" ON)
+option(STRATA_SYCL_EXPERT_BENCH "Build the native expert benchmark without the parity targets" OFF)
 # Q6_K gate/up in the grouped expert kernels (UD-Q6_K_XL, layer 2 of UD-Q5_K_XL): on by default, as in the CUDA / HIP
 # build (MODEL-UPDATE Phase 1)
 option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_K_XL, UD-Q5_K_XL)" ON)
@@ -712,13 +713,6 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
         set_tests_properties(native_expert_parity_new_${_g}_${_d} PROPERTIES TIMEOUT 600)
       endforeach()
     endforeach()
-    # SYCL port: the same grouped native experts timed per mode on real GGUF rows at the decode window's shape
-    # (G experts, T tokens), checked bit for bit against the reference mode.  The source was in the tree without a
-    # target, so the numbers that decide the decode expert path could not be reproduced.
-    #   native_expert_bench <shard1.gguf> <layer> <G> <T> <ref mode> <mode> [iters]
-    add_executable(native_expert_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/native_expert_bench.cpp)
-    target_include_directories(native_expert_bench PRIVATE ${STRATA_ROOT}/third_party/ggml)
-    target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu)
     # Gyro (APR) trellis experts on real GGUF tensors: tq_sycl_parity <pack> <model.gguf> [layer ...]
     add_executable(tq_sycl_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/tq_sycl_parity.cpp)
     target_include_directories(tq_sycl_parity PRIVATE ${STRATA_ROOT}/third_party/ggml)
@@ -732,4 +726,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     add_executable(kq_cpu_bench ${STRATA_ROOT}/src/kernels/cpu/kq_cpu_bench.cpp)
     target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)
   endif()
+endif()
+
+if(STRATA_NATIVE_EXPERTS AND (STRATA_SYCL_PARITY OR STRATA_SYCL_EXPERT_BENCH))
+  add_executable(native_expert_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/native_expert_bench.cpp)
+  target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu)
 endif()

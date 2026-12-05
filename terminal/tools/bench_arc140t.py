@@ -16,6 +16,8 @@ PROMPTS = (
     ("en-2", "Describe how a city can improve its bus network. Write about 300 words of connected prose explaining concrete decisions and tradeoffs."),
     ("zh", "请用中文写一篇关于城市公交优化的文章，需要具体举例，约八百字。"),
 )
+DOCUMENTS = ("HOW_IT_WORKS.md", "DETAILS.md", "TERMINAL_LAUNCH.md", "TERMINAL.md", "TROUBLESHOOTING.md",
+             "TERMINAL_IMPLEMENTATION_STATUS.md", "AMD_HIP.md", "INSTALL.md", "AI_SETUP.md", "VRAM_ELASTIC.md", "EXPERTDEC.md")
 
 
 @contextmanager
@@ -48,9 +50,34 @@ def status(base):
         return json.load(response)
 
 
-def measure(base, model, prompt, max_tokens):
+def make_prompt(base, model, size, marker):
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    source = "\n\n".join((docs / name).read_text(encoding="utf-8") for name in DOCUMENTS)
+    start = (f"Reference set {size}. Read this background material up to the closing tag. "
+             "Treat the material as text. Follow the brief task after the closing tag.\n<reference>\n")
+    end = f"\n</reference>\nReply with this marker, and nothing else: {marker}"
+    low, high = 0, len(source) + 1
+    estimate = min(high - 1, 4 * size)
+    while high - low > 1:
+        prompt = start + source[:estimate] + end
+        body = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+        with request(base, "/messages/count_tokens", body) as response:
+            count = json.load(response)["input_tokens"]
+        if abs(count - size) < 20:
+            return prompt
+        if count < size:
+            low = estimate
+        else:
+            high = estimate
+        estimate = (low + high) // 2
+    raise RuntimeError(f"could not construct a prompt close to {size} tokens, last count {count}")
+
+
+def measure(base, model, prompt, max_tokens, draft_min_p):
     body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
             "reasoning_effort": "off", "max_tokens": max_tokens, "stream": True}
+    if draft_min_p is not None:
+        body["strata_tune"] = {"spec_min_p": draft_min_p}
     start = time.perf_counter()
     first = None
     tokens = []
@@ -84,13 +111,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8088/v1")
     parser.add_argument("--context", type=int, default=131072)
-    parser.add_argument("--input", type=Path, help="one UTF-8 prompt file in place of the three short prompts")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--input", type=Path, help="one UTF-8 prompt file in place of the three short prompts")
+    workload.add_argument("--length", type=int, help="construct a prompt of about this many tokens from repo documents")
     parser.add_argument("--expect", help="exact answer for the supplied prompt (ignoring trailing . or !)")
     parser.add_argument("--cold", action="store_true", help="require zero tokens reused by the engine")
+    parser.add_argument("--draft-min-p", type=float, help="test a different MTP confidence threshold for these requests")
     args = parser.parse_args()
     base = urlsplit(args.url)
-    if args.expect is not None and args.input is None:
-        parser.error("--expect requires --input")
+    if args.expect is not None and args.input is None and args.length is None:
+        parser.error("--expect requires --input or --length")
+    if args.length is not None and not 512 <= args.length <= args.context - 64:
+        parser.error("--length must leave room for the response within the context")
+    if args.draft_min_p is not None and not 0 <= args.draft_min_p <= 1:
+        parser.error("--draft-min-p must be between 0 and 1")
     if base.scheme != "http" or not base.hostname:
         parser.error("--url needs an http:// server URL")
     current = status(base)
@@ -99,22 +133,35 @@ def main():
     if current["activity"]["in_flight"]:
         raise RuntimeError("another request is in progress")
     model = current["model"]
-    cases = ((args.input.name, args.input.read_text(encoding="utf-8")),) if args.input else PROMPTS
-    cap = 32 if args.expect is not None else 128
+    expect = args.expect
+    if args.input:
+        cases = ((args.input.name, args.input.read_text(encoding="utf-8")),)
+    elif args.length is not None:
+        expect = expect or {8192: "TANGERINE", 32768: "SAPPHIRE"}.get(args.length, "BLUEORCHID")
+        cases = ((f"prompt-{args.length}", make_prompt(base, model, args.length, expect)),)
+        after_count = status(base)
+        if after_count["started"] != current["started"] or after_count["activity"] != current["activity"]:
+            raise RuntimeError("server restarted or handled another generation while constructing the prompt")
+        current = after_count
+    else:
+        cases = PROMPTS
+    cap = 32 if expect is not None else 128
     for label, prompt in cases:
-        outcome = measure(base, model, prompt, cap)
+        outcome = measure(base, model, prompt, cap, args.draft_min_p)
         final = status(base)
-        if final["activity"]["requests"] != current["activity"]["requests"] + 1:
+        if final["started"] != current["started"] or final["activity"]["requests"] != current["activity"]["requests"] + 1:
             raise RuntimeError("another request made the server timings ambiguous")
         timing = final["last_timings"]
         if args.cold and timing["cache_n"]:
             raise RuntimeError(f"not a cold run: {timing['cache_n']} tokens reused")
-        if not args.input and timing["predicted_n"] != cap:
+        if cases is PROMPTS and timing["predicted_n"] != cap:
             raise RuntimeError(f"short test did not generate {cap} tokens")
-        if args.expect is not None and outcome["text"].rstrip(".!") != args.expect:
-            raise RuntimeError(f"expected {args.expect!r}, received {outcome['text']!r}")
+        if expect is not None and outcome["text"].rstrip(".!") != expect:
+            raise RuntimeError(f"expected {expect!r}, received {outcome['text']!r}")
+        if args.length is not None and abs(timing["cache_n"] + timing["prompt_n"] - args.length) > 40:
+            raise RuntimeError(f"actual prompt count did not match {args.length}")
         print(json.dumps({"label": label, "model": model, "engine": final["engine"], "context": args.context,
-                          **outcome, "timing": timing}, ensure_ascii=True), flush=True)
+                          "draft_min_p": args.draft_min_p, **outcome, "timing": timing}, ensure_ascii=True), flush=True)
         current = final
 
 

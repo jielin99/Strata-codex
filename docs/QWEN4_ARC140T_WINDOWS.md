@@ -114,9 +114,29 @@ curl.exe --fail --max-time 300 http://127.0.0.1:8088/v1/chat/completions ^
 
 固定 128K 上下文上限和 MTP `K=2`，在同一台机器上用两份无前缀缓存的输入对比分块。8,191 token 的首字延迟从 113.7 秒降至 83.8 秒，32,759 token 从 442.8 秒降至 325.1 秒。两种分块都返回了预期标记，各方案的 10,240 个专家缓存槽均已填满。1024 分块下也复测了 `K=3`，三条中英文请求的生成速度与 `K=2` 基本持平，贪心解码文本逐字一致。
 
+同一台机器使用新版 q4_lite 引擎进一步比较了 2048 和 4096 分块。两轮均保留 128K 上限、MTP `K=2` 和全部 10,240 个专家槽，冷输入在每轮使用完全相同的文本。
+
+| 实际输入 | 2048 分块首字延迟 | 4096 分块首字延迟 | 首字耗时减少 |
+| --- | ---: | ---: | ---: |
+| 8,191 token | 91.3 秒 | 70.7 秒 | 22.6% |
+| 32,759 token | 329.5 秒 | 272.8 秒 | 17.2% |
+
+两轮均返回预期标记。可用 `--arc-prefill 4096` 为这台机器启用长提示词配置。切换后重启服务，三条中英文贪心回复和 1,261 token 请求均与基线一致。三条短请求的生成速度为 14.2、12.9、12.8 tok/s。128K 是本轮设置的上下文上限，表中给出实际读入的长度。
+
 复测时对每个配置使用独占 GPU 的新服务实例。以下命令记录首字延迟、生成速度、缓存命中、提示词和回复的 SHA-256。提供 UTF-8 提示词文件与预期答案时，可复测实际长度的冷输入。
 
 ```bat
 terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --url http://127.0.0.1:8088/v1 --cold
 terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --input long-prompt.txt --expect BLUEORCHID --cold
+terminal\.venv\Scripts\python.exe terminal\tools\bench_arc140t.py --length 32768 --cold
 ```
+
+### 专家内核微基准
+
+在第 2 节使用的 oneAPI CMD 环境中，用 `-DSTRATA_SYCL_EXPERT_BENCH=ON` 重新配置同一个 q4_lite 构建目录，再构建 `native_expert_bench` 目标。它读取第一份原始 GGUF 分片，比较指定层和解码窗口的专家内核耗时与输出。
+
+```bat
+native_expert_bench.exe <shard1.gguf> 0,1,39 16 2 0 8 40
+```
+
+这三个层的 IQ4_XS/Q4_K 专家在两种内核下逐位一致。两 token 窗口中，模式 8 的端到端内核耗时为基线模式 0 的 1.5–1.9 倍，因此此机器保留模式 0。微基准的 GB/s 按参与计算的权重字节和耗时折算。
