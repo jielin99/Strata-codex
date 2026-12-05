@@ -4,7 +4,7 @@
 `v0.2.28`。首次目标是在笔记本上编译本地 SYCL 引擎，并复用已有的 Qwen4-35B-A3B
 `UD-IQ4_XS` 完成纯文本推理。
 旧版的 [140T 实验](https://github.com/jielin99/Strata-codex/blob/lab/140t/lab/analysis/closing.md) 实测的是
-Qwen3.8-Flash-Next。这里沿用旧版的 Level Zero 适配器和较小的提示词分块，等待本版真机验证。
+Qwen3.8-Flash-Next。这里沿用旧版的 Level Zero 适配器和较小的提示词分块，并已完成本手册末尾的真机验收。
 
 ## 1. 克隆并确认工具
 
@@ -62,11 +62,11 @@ call START-HERE.bat --setup --backend sycl --family qwen4-35b-a3b --model UD-IQ4
   --host 127.0.0.1 --port 8088 --yes --no-browser
 ```
 
-想先准备再启动时加 `--no-start`，然后在已加载 oneAPI 的 CMD 中运行安装输出指定的启动脚本。
+想先准备再启动时加 `--no-start`，然后在已加载 oneAPI 的 CMD 中运行 `terminal\run-qwen4-35b-a3b-ud-iq4_xs.bat`。
 首次启动会编译 GPU 内核。安装沿用上游的权重校验、分片准备和本地 API 服务。
 
 首次配置关闭看图、MTP 和 Loop，设为 8K 上下文、512 token 提示词分块。引擎为 Windows 共享内存保留
-系统余量，缓存放不下的专家可以从 SSD 读取。
+系统余量。此配置在填充缓存时从 GGUF 按需读取专家，运行所需的专家需要全部装入 GPU 缓存。
 
 ## 4. 真机验收
 
@@ -76,10 +76,10 @@ call START-HERE.bat --setup --backend sycl --family qwen4-35b-a3b --model UD-IQ4
 curl.exe --fail --max-time 30 http://127.0.0.1:8088/v1/models
 curl.exe --fail --max-time 300 http://127.0.0.1:8088/v1/chat/completions ^
   -H "Content-Type: application/json" ^
-  --data-raw "{\"model\":\"qwen4-35b-a3b-ud-iq4_xs\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 plus 25? Answer with the number only.\"}],\"temperature\":0,\"max_tokens\":32}"
+  --data-raw "{\"model\":\"qwen4-35b-a3b-ud-iq4_xs\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 plus 25? Answer with the number only.\"}],\"temperature\":0,\"reasoning_effort\":\"off\",\"max_tokens\":32}"
 curl.exe --fail --max-time 300 http://127.0.0.1:8088/v1/chat/completions ^
   -H "Content-Type: application/json" ^
-  --data-raw "{\"model\":\"qwen4-35b-a3b-ud-iq4_xs\",\"messages\":[{\"role\":\"user\",\"content\":\"Name the capital of Japan in one word.\"}],\"temperature\":0,\"max_tokens\":32}"
+  --data-raw "{\"model\":\"qwen4-35b-a3b-ud-iq4_xs\",\"messages\":[{\"role\":\"user\",\"content\":\"Name the capital of Japan in one word.\"}],\"temperature\":0,\"reasoning_effort\":\"off\",\"max_tokens\":32}"
 ```
 
 - 两条请求应连续返回合理文本。再发送一条超过 512 token 的提示词，确认能读完整并生成回答。
@@ -88,3 +88,11 @@ curl.exe --fail --max-time 300 http://127.0.0.1:8088/v1/chat/completions ^
   枚举失败先查 oneAPI 环境和驱动。构建失败保留首条编译错误。加载或连续请求失败时先保留本轮参数和日志。
 - 内存不足时可尝试更小的 `UD-IQ3_XXS`，需要该量化自己的权重分片，两种量化可以共用 PLE 分片。
 - 纯文本基线通过后，再单独尝试 `UD-Q4_K_XL` 或更长上下文，每次只改一项并重复同一组请求。
+
+## 5. 已验证的 ThinkPad 基线
+
+- Windows 11，Core Ultra 9 285H，64 GB RAM，Arc 140T 驱动 32.0.101.8826。
+- Visual Studio 2022 Build Tools 17.14.41、Windows SDK 10.0.26100、oneAPI 2026.1.1、CMake 4.4.4、Ninja 1.13.2、Python 3.12.10。引擎版本 0.1.75.0，几何形状 q4_lite。
+- 两份已有的 UD-IQ4_XS GGUF 分片通过 SHA-256 校验，准备文件约 20.7 GB。缺少可选的 mmproj-BF16.gguf 时，安装继续并保持纯文本配置。
+- Level Zero 枚举和 START-HERE.bat --check 均通过。引擎日志显示 6 GiB 系统余量、约 40 GiB 共享内存预算，以及已全部填充的 10,240 个专家缓存槽（16.25 GiB）。
+- 本地 API 连续返回 42 和 Tokyo。第三条请求完整读入 1,261 个 token 后返回末尾标记 BLUEORCHID。服务重启后返回 63，模型列表仍报告 8,192 token 上下文。
