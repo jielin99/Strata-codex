@@ -59,6 +59,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -12023,11 +12024,32 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if gguf.is_file() else None
 
 
+def qwen4_arc140t_mtp_rt(prep: Path, shard1: Path) -> Path:
+    """Prepare the native draft layer embedded in the UD-IQ4_XS GGUF."""
+    rt = prep / "mtp-embedded-native"
+    files = ("dense.bin", "dense.txt", "experts.bin", "experts.txt")
+    tool = qwen4_gguf_tool("tools/qwen4_mtp_rt.py", "extracts the embedded draft layer", "UD-IQ4_XS")
+    if not all(qwen4_fresh(rt / name, shard1, tool) for name in files):
+        free = free_gb(prep)
+        if free is not None and free < 0.65:
+            fail(f"not enough free disk space in {prep}: the embedded MTP runtime needs about 0.63 GB")
+        with tempfile.TemporaryDirectory(prefix=".mtp-", dir=prep) as tmp:
+            staged = Path(tmp)
+            run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(staged), "--experts", "native"])
+            rt.mkdir(exist_ok=True)
+            for name in files:
+                (staged / name).replace(rt / name)
+    refresh_draft_vocab(rt)
+    return rt
+
+
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
     qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
+    arc140t_engine = getattr(a, "_arc140t_engine", None)
+    arc140t_mtp = arc140t_engine is not None and mtp_mode == "on"
     if ple_asked:
         warn(f"--ple does not apply to {model}: its second file holds the PLE table")
     kv = kv or qwen4_family.kv_default(model)
@@ -12065,7 +12087,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
     if mtp_mode != "off" and not defer_mtp and mac_gguf:
         prep_need += 0.2                                             # the Metal draft layer: the converted GGUF (0.1 GB) and the vocab; MTP.strata (0.38 GB) is fetched with the model files
-    elif mtp_mode != "off" and not defer_mtp and not (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+    elif mtp_mode != "off" and not arc140t_mtp and not defer_mtp and not (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
         prep_need += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
     if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
@@ -12090,7 +12112,6 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(4, "the Qwen4-35B-A3B engine")
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
-    arc140t_engine = getattr(a, "_arc140t_engine", None)
     if arc140t_engine is not None:
         SHAPE_ENGINE["local_exe"] = str(arc140t_engine)
         eng, lib_dirs = arc140t_engine.parent, []
@@ -12128,7 +12149,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(7, "writing the start script")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
-    if mac_gguf:
+    if arc140t_mtp:
+        mtp_rt = qwen4_arc140t_mtp_rt(prep, shard1)
+    elif mac_gguf:
         mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
     else:
         if defer_mtp and (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
@@ -12147,13 +12170,13 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mmproj is not None and not reader.is_file():
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
         mmproj = None
-    spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
+    spec_k = 2 if arc140t_mtp else qwen4_fit.mtp_spec_k((gpu or {}).get("name"))
     args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
     if arc140t_engine is not None:
-        args[args.index("--prefill") + 1] = "512"
+        args[args.index("--prefill") + 1] = "1024" if arc140t_mtp else "512"
         args.extend(("--stream-experts", "--no-prefill-borrow"))
         cfg["env"] = QWEN4_ARC140T_ENV.copy()
     if backend != "cuda":
@@ -12173,6 +12196,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = spec_k
+    if arc140t_mtp:
+        cfg.update(drafting="mtp", mtp=True)
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]
@@ -12275,7 +12300,10 @@ def qwen4_windows_arc140t_setup(a) -> int:
     if not qwen4_family.is_gguf_build(a.model):
         fail("this Arc 140T route requires a Qwen4 UD GGUF build", hint)
     a.context = a.context if a.context is not None else 8192
-    a.vision, a.mtp, a.loop = "no", "off", "off"
+    if a.mtp == "on" and a.model != "UD-IQ4_XS":
+        fail("--mtp on for the Arc 140T has been validated with UD-IQ4_XS", "use --model UD-IQ4_XS for the embedded draft layer")
+    a.vision, a.loop = "no", "off"
+    a.mtp = "on" if a.mtp == "on" else "off"
     a._arc140t_engine = exe
     ram = ram_gb()
     gpu = {"index": 0, "name": "Intel Arc 140T", "unified_gb": ram}
