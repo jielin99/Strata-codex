@@ -12176,7 +12176,11 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
     if arc140t_engine is not None:
-        args[args.index("--prefill") + 1] = "1024" if arc140t_mtp else "512"
+        chunk = 512
+        if arc140t_mtp:
+            # The 2048-token profile was validated on the 64 GB Arc 140T.
+            chunk = 2048 if ram_gib >= 60 else 1024
+        args[args.index("--prefill") + 1] = str(chunk)
         args.extend(("--stream-experts", "--no-prefill-borrow"))
         cfg["env"] = QWEN4_ARC140T_ENV.copy()
     if backend != "cuda":
