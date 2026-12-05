@@ -12090,9 +12090,15 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(4, "the Qwen4-35B-A3B engine")
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
-    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
-    if meta.get("component") != "missing":
-        ok(f"engine: {Path(eng) / qwen4_family.EXE}")
+    arc140t_engine = getattr(a, "_arc140t_engine", None)
+    if arc140t_engine is not None:
+        SHAPE_ENGINE["local_exe"] = str(arc140t_engine)
+        eng, lib_dirs = arc140t_engine.parent, []
+        ok(f"engine: {arc140t_engine}")
+    else:
+        llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+        if meta.get("component") != "missing":
+            ok(f"engine: {Path(eng) / qwen4_family.EXE}")
 
     step(5, f"downloading {fam['title']} {model}")
     shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model)
@@ -12146,6 +12152,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+    if arc140t_engine is not None:
+        args[args.index("--prefill") + 1] = "512"
+        args.extend(("--stream-experts", "--no-prefill-borrow"))
+        cfg["env"] = QWEN4_ARC140T_ENV.copy()
     if backend != "cuda":
         cfg["backend"] = backend
     if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
@@ -12219,6 +12229,56 @@ def qwen4_backend(a, hip) -> str:
     if getattr(a, "backend", None) == "sycl":
         return "sycl"
     return "metal" if sys.platform == "darwin" else "hip" if hip else "cuda"
+
+
+QWEN4_ARC140T_ENV = {
+    "ONEAPI_DEVICE_SELECTOR": "level_zero:gpu",
+    "SYCL_UR_USE_LEVEL_ZERO_V2": "0",
+    "ZES_ENABLE_SYSMAN": "1",
+    "UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS": "1",
+    "STRATA_UMA": "1",
+    "STRATA_WINDOW_SYNC": "1",
+    "STRATA_VERIFY_NO_HOST": "0",
+}
+
+
+def qwen4_windows_arc140t_setup(a) -> int:
+    """Prepare a Qwen4 GGUF with a locally compiled SYCL engine for the single 140T."""
+    from strata_control import engine_component
+
+    hint = "follow docs/QWEN4_ARC140T_WINDOWS.md for the oneAPI CMD environment and local build"
+    if not any(d["vendor"] == "8086" and d["device"] == 0x7D51 for d in engine_component.windows_display_adapters()):
+        fail("Windows did not report an Intel Arc 140T (8086:7d51)", hint)
+    exe = Path(a.prebuilt).resolve()
+    if exe.name.lower() != "strata.exe" or not exe.is_file():
+        fail("the Arc 140T setup needs --prebuilt <path to the local q4_lite strata.exe>", hint)
+    sycl_ls = shutil.which("sycl-ls")
+    if not sycl_ls:
+        fail("sycl-ls was not found in this CMD environment", hint)
+    env = {**os.environ, **QWEN4_ARC140T_ENV}
+    try:
+        listed = subprocess.run([sycl_ls], env=env, capture_output=True, text=True, errors="replace", timeout=30)
+        geometry = subprocess.run([str(exe), "--geometry"], env=env, capture_output=True, text=True, errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fail(f"the Arc 140T engine preflight failed: {exc}", hint)
+    devices = [line for line in listed.stdout.splitlines() if line.startswith("[level_zero:gpu]")]
+    if listed.returncode or len(devices) != 1 or "140t" not in devices[0].lower():
+        fail("Level Zero did not report exactly one GPU, the Intel Arc 140T", hint)
+    if geometry.returncode or geometry.stdout.strip() != qwen4_family.SHAPE:
+        fail(f"{exe} did not report the q4_lite geometry (exit {geometry.returncode})", hint)
+    ok(f"Level Zero: {devices[0]}")
+    ok(f"Qwen4 engine: {exe}")
+    if a.check:
+        return 0
+    a.model = a.model or "UD-IQ4_XS"
+    if not qwen4_family.is_gguf_build(a.model):
+        fail("this Arc 140T route requires a Qwen4 UD GGUF build", hint)
+    a.context = a.context if a.context is not None else 8192
+    a.vision, a.mtp, a.loop = "no", "off", "off"
+    a._arc140t_engine = exe
+    ram = ram_gb()
+    gpu = {"index": 0, "name": "Intel Arc 140T", "unified_gb": ram}
+    return install_qwen4(a, a.family, gpu, False, [], None, [], a.port or 8080, ram, None)
 
 
 def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, extra_dirs=(), what: str = "") -> Path | None:
@@ -14430,6 +14490,8 @@ def main() -> int:
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             return ling32_intel_setup(a, intel)
     if a.family in QWEN4_FAMILIES and a.backend == "sycl":
+        if WIN and not CONTROL and a.prebuilt != PREBUILT_URL:
+            return qwen4_windows_arc140t_setup(a)
         fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
         if CONTROL:

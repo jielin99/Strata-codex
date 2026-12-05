@@ -40,6 +40,17 @@
 
 namespace dpct {
 namespace detail {
+#if defined(_WIN64)
+// WDDM charges allocations to the system commit limit as well as physical RAM.
+inline bool windows_uma_available(size_t &available) {
+  MEMORYSTATUSEX memory{};
+  memory.dwLength = sizeof(memory);
+  if (!GlobalMemoryStatusEx(&memory)) return false;
+  available = static_cast<size_t>(std::min(memory.ullAvailPhys, memory.ullAvailPageFile));
+  return true;
+}
+#endif
+
 static void get_version(const sycl::device &dev, int &major, int &minor) {
   // Version string has the following format:
   // a. OpenCL<space><major.minor><space><vendor-specific-information>
@@ -537,6 +548,14 @@ public:
   /// \param [out] free_memory The number of bytes of free memory on the SYCL device.
   /// \param [out] total_memory The number of bytes of total memory on the SYCL device.
   void get_memory_info(size_t &free_memory, size_t &total_memory) {
+#if defined(_WIN64)
+    const char *uma = std::getenv("STRATA_UMA");
+    if (uma && std::strcmp(uma, "1") == 0 && detail::windows_uma_available(free_memory)) {
+      total_memory = get_global_mem_size();
+      if (total_memory) free_memory = std::min(free_memory, total_memory);
+      return;
+    }
+#endif
 #if (defined(__SYCL_COMPILER_VERSION) && __SYCL_COMPILER_VERSION >= 20221105)
     if (!has(sycl::aspect::ext_intel_free_memory)) {
       std::cerr << "get_memory_info: ext_intel_free_memory is not supported." << std::endl;

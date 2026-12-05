@@ -66,9 +66,12 @@ static unsigned long long own_drm_local_bytes() {
 
 // #6448: is the current device an integrated GPU (one pool of memory with the system)?  dpct's integrated flag (#3729),
 // per device: a box can mix an integrated GPU with a discrete one, and the answer is the CURRENT device's.  STRATA_UMA=1
-// / =0 overrides it for every device.  Linux only, as the MemAvailable rule (#409) was: /proc/meminfo is what it reads.
+// / =0 overrides it on Linux. On Windows, the local Arc 140T setup opts in explicitly.
 bool device_unified_memory() {
-#if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
+#if defined(_WIN64)
+    const char* mode = std::getenv("STRATA_UMA");
+    return mode && std::strcmp(mode, "1") == 0;
+#elif defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
     static const int forced = uma_override(std::getenv("STRATA_UMA"));   // -1: from the device, 0: a card, 1: integrated
     if (forced >= 0) return forced == 1;
     static std::atomic<int> uma_cache[64];   // 0 unknown, 1 integrated (unified memory), 2 discrete
@@ -107,6 +110,12 @@ uint64_t uma_headroom_bytes() {
 bool uma_memory(uint64_t& available, uint64_t& pooled) {
     available = 0;
     pooled = 0;
+#if defined(_WIN64)
+    size_t windows_available = 0;
+    if (!dpct::detail::windows_uma_available(windows_available)) return false;
+    available = windows_available;
+    return true;
+#else
     std::FILE* m = std::fopen("/proc/meminfo", "r");
     if (m == nullptr) return false;
     char line[256];
@@ -115,6 +124,7 @@ bool uma_memory(uint64_t& available, uint64_t& pooled) {
         if (uma_meminfo_line(line, available, pooled)) got = true;
     std::fclose(m);
     return got;
+#endif
 }
 
 // #6448: what the model may take on an integrated GPU: the RAM the system can give (uma_memory) less the headroom kept
