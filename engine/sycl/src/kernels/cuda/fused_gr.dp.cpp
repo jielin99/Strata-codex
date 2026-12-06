@@ -729,12 +729,12 @@ __dpct_inline__ void gr_down_multi_direct_kernel(GrMulti m) {
 constexpr int GRS_COLS = 128, GRS_SLICES = D / GRS_COLS, GRS_ROWS = LR + HC;   // 80 slices, 324 rows
 constexpr int GRS_RB = (GRS_ROWS + WARPS * 8 - 1) / (WARPS * 8);                // 6 blocks of 64 rows
 // MORE (gr_more_groups): one work-group per (slice, row block) - 480 groups instead of 80; every row's sum is the same
-template <bool MORE = false>
+template <bool MORE = false, int TOKENS = 0>
 __dpct_inline__ void gr_down_sliced_kernel(GrMulti m, float* tile) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int t = (int) item.get_local_id(2), lane = t & 31, warp = t >> 5;
     const int g = (int) item.get_group(2);
-    const int T = m.T, sl = MORE ? g / GRS_RB : g, c0 = sl * GRS_COLS;
+    const int T = TOKENS ? TOKENS : m.T, sl = MORE ? g / GRS_RB : g, c0 = sl * GRS_COLS;
     const int r_first = MORE ? (g % GRS_RB) * WARPS * 8 : 0, r_end = MORE ? r_first + WARPS * 8 : GRS_ROWS;
     for (int i = t; i < T * GRS_COLS; i += THREADS) {
         const int k = i / GRS_COLS, c = i - k * GRS_COLS;
@@ -747,22 +747,36 @@ __dpct_inline__ void gr_down_sliced_kernel(GrMulti m, float* tile) {
         const int r = r0 + warp * 8 + rsub;
         const bool ok = r < LR || (r < GRS_ROWS && inj);
         const uint16_t* wrow = r < LR ? m.a[0].w_down + (size_t) r * D : m.a[0].w_inject + (size_t) (ok ? r - LR : 0) * D;
-        sycl::uint4 wv[4];
+        constexpr int max_tokens = TOKENS ? TOKENS : kFusedGrMaxT;
+        float acc[max_tokens];
+        if constexpr (TOKENS) {
+            // Keep one chunk of the weight row live while accumulating each token in the same order.
 #pragma unroll
-        for (int cc = 0; cc < 4; ++cc)
-            wv[cc] = ok ? reinterpret_cast<const sycl::uint4*>(wrow + c0)[q + 4 * cc] : sycl::uint4(0, 0, 0, 0);
-        float acc[kFusedGrMaxT];
+            for (int k = 0; k < TOKENS; ++k) acc[k] = 0.0f;
 #pragma unroll
-        for (int k = 0; k < kFusedGrMaxT; ++k) {
-            acc[k] = 0.0f;
-            if (k < T) {
+            for (int cc = 0; cc < 4; ++cc) {
+                const sycl::uint4 w = ok ? reinterpret_cast<const sycl::uint4*>(wrow + c0)[q + 4 * cc] : sycl::uint4(0, 0, 0, 0);
 #pragma unroll
-                for (int cc = 0; cc < 4; ++cc) acc[k] += dot8(wv[cc], tile + k * GRS_COLS + (q + 4 * cc) * 8);
+                for (int k = 0; k < TOKENS; ++k)
+                    acc[k] += dot8(w, tile + k * GRS_COLS + (q + 4 * cc) * 8);
+            }
+        } else {
+            sycl::uint4 wv[4];
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc)
+                wv[cc] = ok ? reinterpret_cast<const sycl::uint4*>(wrow + c0)[q + 4 * cc] : sycl::uint4(0, 0, 0, 0);
+#pragma unroll
+            for (int k = 0; k < max_tokens; ++k) {
+                acc[k] = 0.0f;
+                if (k < T) {
+#pragma unroll
+                    for (int cc = 0; cc < 4; ++cc) acc[k] += dot8(wv[cc], tile + k * GRS_COLS + (q + 4 * cc) * 8);
+                }
             }
         }
         auto sg = item.get_sub_group();
 #pragma unroll
-        for (int k = 0; k < kFusedGrMaxT; ++k) {
+        for (int k = 0; k < max_tokens; ++k) {
             if (k >= T) break;
             float v = acc[k];
             v += sycl::permute_group_by_xor(sg, v, 1);
@@ -771,6 +785,26 @@ __dpct_inline__ void gr_down_sliced_kernel(GrMulti m, float* tile) {
         }
     }
 }
+template <int T>
+void launch_gr_down_v2(dpct::queue_ptr st, const GrMulti& m) {
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> tile(sycl::range<1>(T * GRS_COLS), cgh);
+        cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_v2, dpct_kernel_scalar<T>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, GRS_SLICES * THREADS), sycl::range(1, 1, THREADS)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                gr_down_sliced_kernel<false, T>(m, tile.get_multi_ptr<sycl::access::decorated::no>().get());
+            });
+    });
+}
+
+template <int T = kFusedGrMaxT>
+void dispatch_gr_down_v2(dpct::queue_ptr st, const GrMulti& m) {
+    if constexpr (T > 1) {
+        if (m.T < T) return dispatch_gr_down_v2<T - 1>(st, m);
+    }
+    launch_gr_down_v2<T>(st, m);
+}
+
 static_assert(GRS_SLICES % 8 == 0, "the 8-at-a-time reduce reads whole groups of 8 slices");
 template <bool MORE = false, bool REUSE_LO = false>
 __dpct_inline__ void gr_down_reduce_kernel(GrMulti m) {
@@ -864,8 +898,9 @@ Consult with your hardware vendor to find the total register size available and
 adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
 // COLS: columns per block (UPM_COLS, or UPM_COLS_MORE with LO_ONCE under gr_more_groups)
-template <int COLS = UPM_COLS, bool ILP = false, bool LO_ONCE = false, bool REUSE = false>
+template <int COLS = UPM_COLS, bool ILP = false, bool LO_ONCE = false, bool REUSE = false, bool DEFER_EPILOGUE = false>
 __dpct_inline__ void gr_up_multi_kernel(GrMulti m) {   // stream sum unchanged, so the same bits; more blocks, fewer serial rows per warp
+    static_assert(!DEFER_EPILOGUE || (!ILP && !LO_ONCE && !REUSE));
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     float[kFusedGrMaxT][LR]>(
@@ -891,7 +926,7 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         x /= (float) HC;
         const float v = x / (1.0f + sycl::native::exp(-x));
         lo[k][r] = v;
-        if (!LO_ONCE || item_ct1.get_group(2) == 0) GR_PICK(m, k, lo)[r] = v;   // the same values in every block
+        if ((!LO_ONCE && !DEFER_EPILOGUE) || item_ct1.get_group(2) == 0) GR_PICK(m, k, lo)[r] = v;
     }
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
@@ -928,7 +963,7 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         // the epilogue inputs of this lane's token, fetched while the dots run
         float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
         bool apply = false;
-        if (lane < T) {
+        if (!DEFER_EPILOGUE && lane < T) {
             if (!REUSE || !m.cached_norm || pApply) rv = pR[i];
             if (!REUSE || !m.cached_norm) {
                 wn = pWn[i];
@@ -964,16 +999,35 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             float acc = dot8(wa, lo[k] + lane * 8);
             if (lane < LR / 8 - 32) acc += dot8(wb, lo[k] + (32 + lane) * 8);
             acc = warp_sum(acc);
-            if (lane == k) mine = acc;
+            if (lane == k) {
+                if constexpr (DEFER_EPILOGUE) g[k][c][dd] = acc;
+                else mine = acc;
+            }
         }
         }
-        if (lane < T) {
+        if (!DEFER_EPILOGUE && lane < T) {
             if (apply) {
                 rv = sycl::fma(bo, 2.0f * sigmoidf_(ip / (float)HC), rv);
                 pRout[i] = rv;
             }
             const float x = REUSE && m.cached_norm ? m.xn[(size_t) lane * D + i] : rv * wn * rsc;
             g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    if constexpr (DEFER_EPILOGUE) {
+        // Store the row dots first so all threads can work on the epilogues together.
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        for (int j = t; j < T * HC * COLS; j += THREADS) {
+            const int k = j / (HC * COLS), r = j % (HC * COLS);
+            const int c = r / COLS, dd = r % COLS, i = c * N + d0 + dd;
+            const FusedGrArgs& a = m.a[k];
+            float rv = a.R[i];
+            if (a.apply) {
+                rv = sycl::fma(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float)HC), rv);
+                a.R_out[i] = rv;
+            }
+            const float x = rv * a.w_norm[i] * a.rs[c];
+            g[k][c][dd] = x * sigmoidf_(g[k][c][dd]);
         }
     }
     /*
@@ -1246,6 +1300,18 @@ void launch_gr_up_cols(dpct::queue_ptr st, const GrMulti& m, bool grf) {
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C>(m); });
 }
 inline void launch_gr_up_multi(dpct::queue_ptr st, const GrMulti& m, bool grf = false) {
+    static const bool defer_epilogue = [] {
+        const char* value = std::getenv("STRATA_GR_UP_EPI");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (defer_epilogue && !grf && !m.cached_norm && !m.cached_lo && !gr_up_ilp() && gr_up_cols() == UPM_COLS) {
+        const sycl::nd_range<3> range(sycl::range(1, 1, UPM_BLOCKS * THREADS), sycl::range(1, 1, THREADS));
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<class gr_up_deferred_epilogue>(range,
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                gr_up_multi_kernel<UPM_COLS, false, false, false, true>(m);
+            });
+        return;
+    }
     switch (gr_up_cols()) {
         case 4: launch_gr_up_cols<4>(st, m, grf); return;
         case 8: launch_gr_up_cols<8>(st, m, grf); return;
@@ -3400,7 +3466,12 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         m.part2 = slice_partials(st);
         m.nsplit = 1;
         const bool big = gr_large_grf(st);
+        static const bool down_v2 = [] {
+            const char* value = std::getenv("STRATA_GR_DOWN_V2");
+            return value && std::strcmp(value, "1") == 0;
+        }();
         if(gf_enabled(st,m) && gf_phase("down")) gf_dispatch_down(st,m);
+        else if (down_v2 && !big) dispatch_gr_down_v2(st, m);
         else strata::kprof::kp(st, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> tl(sycl::range<1>((size_t) kFusedGrMaxT * GRS_COLS), cgh);
             const sycl::nd_range<3> nr(sycl::range(1, 1, GRS_SLICES) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
