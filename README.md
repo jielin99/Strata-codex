@@ -25,6 +25,8 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+**Windows 11 / Intel Arc 140T** · [Qwen4-35B-A3B 适配与真机结果](README.arc140t.md)
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
