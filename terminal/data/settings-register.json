@@ -12748,6 +12748,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_DOWN_V2",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 3470,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC140T_WINDOWS_RESULTS.md:18",
+    "docs/ARC140T_WINDOWS_RESULTS.md:53"
+   ],
+   "first_commit": "9ed55b98be",
+   "first_date": "2026-12-06",
+   "since": "local-v0.2.28-arc140t",
+   "last_commit": "9ed55b98be",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "sycl/kernels",
+   "note": "Set to 1 to specialize sliced HC down by decode window length. Validated on Flash-Next IQ3_XXS at 128K on Windows Arc 140T.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GR_FAST",
    "backends": [
     "cuda-hip"
@@ -13474,6 +13510,42 @@
    "status": "research",
    "owner": "sycl/kernels",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GR_UP_EPI",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
+     "line": 1304,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC140T_WINDOWS_RESULTS.md:18",
+    "docs/ARC140T_WINDOWS_RESULTS.md:53"
+   ],
+   "first_commit": "9ed55b98be",
+   "first_date": "2026-12-06",
+   "since": "local-v0.2.28-arc140t",
+   "last_commit": "9ed55b98be",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "sycl/kernels",
+   "note": "Set to 1 to run the HC up epilogue after the row dots on the plain up path. Validated on Flash-Next IQ3_XXS at 128K on Windows Arc 140T.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67246,6 +67318,42 @@
    "status": "research",
    "owner": "sycl",
    "note": "Tuning string of the staged expert reads of STRATA_SYCL_EXPERT_STAGE: the group batching (sycl/src/core/verify.cpp:1663). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_EXPERT_VMM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/expert_cache.cpp",
+     "line": 121,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/ARC140T_WINDOWS_RESULTS.md:16",
+    "docs/ARC140T_WINDOWS_RESULTS.md:53"
+   ],
+   "first_commit": "b995cc3b6d",
+   "first_date": "2026-12-06",
+   "since": "local-v0.2.28-arc140t",
+   "last_commit": "b995cc3b6d",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "sycl/core",
+   "note": "Set to 1 to map the fixed expert cache from physical segments on a supported single Windows Intel UMA device. Validated on Arc 140T.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -1,6 +1,6 @@
 # Strata × Arc 140T
 
-这个分支基于 Strata `v0.2.28`，在 Windows 11 ThinkPad（Core Ultra 9 285H、Intel Arc 140T、64 GB RAM）上跑通了 Qwen4-35B-A3B `UD-IQ4_XS` 的文本推理和 CPU 识图，上下文上限为 128K。
+这个分支基于 Strata `v0.2.28`，在 Windows 11 ThinkPad（Core Ultra 9 285H、Intel Arc 140T、64 GB RAM）上验证了两套 128K 配置。日常使用 Qwen4-35B-A3B `UD-IQ4_XS`，支持文本推理和 CPU 识图。另可用独立的 `flash_next` 引擎运行 Qwen3.8-Flash-Next `UD-IQ3_XXS`。
 
 ## 适配内容
 
@@ -39,3 +39,5 @@ call terminal\run-qwen4-35b-a3b-ud-iq4_xs.bat
 | 8,995 token 多轮对话只编辑最后一条消息的首字延迟 | 8.4 秒 | 1.7 秒 |
 
 短请求、1,261 token 校验请求及近 128K 冷热校验均通过。测速请求关闭了思考。全新近 128K 输入仍需约 16 分钟才返回首字，复用历史对交互延迟的帮助最大。[配置细节与复现方法](docs/QWEN4_ARC140T_WINDOWS.md)
+
+Qwen3.8 的可选 HC 优化在 128K 对照中将解码从 5.13 提高到 5.58 tok/s。用改动后的源码重编 Qwen4，14 项配对请求的输出逐字一致，包含 32K 冷热检索、并发提交、CPU 识图和重载。[双引擎配置、基准与回归范围](docs/ARC140T_WINDOWS_RESULTS.md)
