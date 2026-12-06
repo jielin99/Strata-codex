@@ -98,6 +98,20 @@ curl.exe --fail --max-time 300 http://127.0.0.1:8088/v1/chat/completions ^
 - Level Zero 枚举和 START-HERE.bat --check 均通过。引擎日志显示 6 GiB 系统余量、约 40 GiB 共享内存预算，以及已全部填充的 10,240 个专家缓存槽（16.25 GiB）。
 - 本地 API 连续返回 42 和 Tokyo。第三条请求完整读入 1,261 个 token 后返回末尾标记 BLUEORCHID。服务重启后返回 63，模型列表仍报告 8,192 token 上下文。
 
+### 可选 CPU 识图
+
+在加载了 Visual Studio 构建环境的 CMD 中编译 CPU 编码器，并将它放到 `strata.exe` 所在目录。
+
+```bat
+cmake -S terminal\tools\vision -B build-vision-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vision-cpu --target strata-vision --parallel 4
+for %I in ("%STRATA140T_ENGINE%") do copy "build-vision-cpu\bin\strata-vision.exe" "%~dpIstrata-vision.exe"
+```
+
+在第 3 节的安装命令中加入 `--vision cpu --gguf-file "mmproj=D:\models\mmproj-BF16.gguf"`，并将路径改为已下载的 BF16 视觉权重。文件约 903 MB，安装会核对 SHA-256。[Unsloth 的视觉权重](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf)
+
+本机 128K 配置使用 8 线程在 CPU 上编码图片，Qwen4 仍由 Arc 140T 推理。通过本地 API 分别上传红色和蓝色方块，均正确识别，端到端耗时 4.2 和 3.8 秒。随后的文本请求正确返回 `42`，10,240 个专家槽仍全部填满。
+
 ### Arc 140T 连续生成
 
 配置启用分段验证（STRATA_VERIFY_STEPPED=1）。专家全部驻留时，引擎先读入 PLE 行并设置就绪标志，再启动验证图。这处理了实测中生成时首个 PLE 标志等待超时并返回 HTTP 503 的情况。已有安装可在运行配置的 env 中加入该变量并重启，或重新执行第 3 节的安装命令。

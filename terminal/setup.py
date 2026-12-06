@@ -12367,7 +12367,8 @@ def qwen4_windows_arc140t_setup(a) -> int:
     a.context = a.context if a.context is not None else 8192
     if a.mtp == "on" and a.model != "UD-IQ4_XS":
         fail("--mtp on for the Arc 140T has been validated with UD-IQ4_XS", "use --model UD-IQ4_XS for the embedded draft layer")
-    a.vision, a.loop = "no", "off"
+    a.vision = "cpu" if a.vision == "cpu" else "no"
+    a.loop = "off"
     a.mtp = "on" if a.mtp == "on" else "off"
     a._arc140t_engine = exe
     ram = ram_gb()

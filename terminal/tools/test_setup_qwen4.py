@@ -1301,7 +1301,7 @@ class Arc140tMtpCache(unittest.TestCase):
 
 
 class Arc140tPreflight(unittest.TestCase):
-    def test_check_requires_the_binary_to_execute_on_the_arc140t(self):
+    def test_setup_checks_the_local_engine_and_honors_cpu_vision(self):
         from strata_control import engine_component
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1312,14 +1312,23 @@ class Arc140tPreflight(unittest.TestCase):
             device = {"backend": "level_zero", "vendor_id": 0x8086, "device_id": 0x7D51, "geometry": "q4_lite"}
             with (mock.patch.object(engine_component, "windows_display_adapters", return_value=[{"vendor": "8086", "device": 0x7D51}]),
                   mock.patch.object(setup.shutil, "which", return_value="sycl-ls"), mock.patch.object(setup, "ok")):
-                with mock.patch.object(setup.subprocess, "run", side_effect=[listed, subprocess.CompletedProcess([], 0, json.dumps(device), "")]) as ran:
+                verified = subprocess.CompletedProcess([], 0, json.dumps(device), "")
+                with mock.patch.object(setup.subprocess, "run", side_effect=[listed, verified]) as ran:
                     self.assertEqual(setup.qwen4_windows_arc140t_setup(params), 0)
                     self.assertEqual(ran.call_args.args[0], [str(exe.resolve()), "--probe-device"])
+                for requested, expected in ((None, "no"), ("cpu", "cpu")):
+                    with (self.subTest(vision=requested),
+                          mock.patch.object(setup.subprocess, "run", side_effect=[listed, verified]),
+                          mock.patch.object(setup, "ram_gb", return_value=63),
+                          mock.patch.object(setup, "install_qwen4", return_value=0) as install):
+                        params = ns(prebuilt=str(exe), check=False, family="qwen4-35b-a3b", port=8088, vision=requested)
+                        self.assertEqual(setup.qwen4_windows_arc140t_setup(params), 0)
+                        self.assertEqual(install.call_args.args[0].vision, expected)
                 device["device_id"] = 0
                 with (mock.patch.object(setup.subprocess, "run", side_effect=[listed, subprocess.CompletedProcess([], 0, json.dumps(device), "")]),
                       mock.patch.object(setup, "fail", side_effect=ValueError("wrong device"))):
                     with self.assertRaisesRegex(ValueError, "wrong device"):
-                        setup.qwen4_windows_arc140t_setup(params)
+                        setup.qwen4_windows_arc140t_setup(ns(prebuilt=str(exe), check=True))
 
 
 class GgufRamAndSlots(unittest.TestCase):
